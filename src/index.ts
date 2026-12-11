@@ -15,7 +15,7 @@ let isTablesReady = false;
 async function ensureTables(db: D1Database) {
   if (isTablesReady) return;
 
-  // 1. 建立完整結構 (補齊 address 欄位)
+  // 1. 建立完整結構 (包含 payment_cards)
   await db.batch([
     db.prepare(`CREATE TABLE IF NOT EXISTS users (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -76,7 +76,7 @@ async function ensureTables(db: D1Database) {
     )`)
   ]);
 
-  // 2. 只有在全新空白資料庫時，才寫入一次初始範例 (避免刪除後又自動長出來)
+  // 2. 只有在全新空白資料庫時，才寫入一次初始範例
   try {
     const storeCount: any = await db.prepare("SELECT COUNT(*) AS count FROM stores").first();
     if (storeCount && storeCount.count === 0) {
@@ -230,7 +230,7 @@ app.post('/api/order/submit', async (c) => {
       return c.json({ success: false, message: '請選擇姓名與至少一項餐點' }, 400);
     }
 
-const db = c.env.DB;
+    const db = c.env.DB;
 
     // 🛡️ 檢查購物車品項所屬店家是否處於「非供餐狀態」 (is_active != 1)
     const itemIds = items.map((it: any) => Number(it.itemId)).filter(id => !isNaN(id));
@@ -288,7 +288,7 @@ app.post('/api/user/add', async (c) => {
   }
 });
 
-// 🌟 修改人員姓名 API (同步連動更新 orders 裡的歷史姓名，避免核銷找不到人)
+// 🌟 修改人員姓名 API
 app.post('/api/user/update', async (c) => {
   try {
     const { userId, newName } = await c.req.json();
@@ -300,16 +300,13 @@ app.post('/api/user/update', async (c) => {
     }
 
     const db = c.env.DB;
-    // 先查舊名字
     const oldUser: any = await db.prepare("SELECT name FROM users WHERE id = ?").bind(uId).first();
     if (!oldUser) {
       return c.json({ success: false, message: '找不到該人員' }, 404);
     }
 
     await db.batch([
-      // 1. 更新 users 表
       db.prepare("UPDATE users SET name = ? WHERE id = ?").bind(cleanName, uId),
-      // 2. 同步把 orders 歷史點餐名字一併改成新名字
       db.prepare("UPDATE orders SET user_name = ? WHERE user_name = ?").bind(cleanName, oldUser.name)
     ]);
 
@@ -333,10 +330,13 @@ app.post('/api/user/delete', async (c) => {
     const user: any = await db.prepare("SELECT name FROM users WHERE id = ?").bind(uId).first();
     if (!user) return c.json({ success: false, message: '找不到該人員' }, 404);
 
-    // 檢查今天是否有未結清訂單
     const activeOrder: any = await db.prepare("SELECT COUNT(*) AS count FROM orders WHERE user_name = ? AND is_paid = 0").bind(user.name).first();
     if (activeOrder && activeOrder.count > 0) {
-      return c.json({ success: false, message: `無法刪除：【${user.name}】今日尚有未結清的訂單！` }, 400); }  await db.prepare("DELETE FROM users WHERE id = ?").bind(uId).run(); return c.json({ success: true, message: `人員【${user.name}】已成功刪除！` });
+      return c.json({ success: false, message: `無法刪除：【${user.name}】今日尚有未結清的訂單！` }, 400);
+    }
+
+    await db.prepare("DELETE FROM users WHERE id = ?").bind(uId).run();
+    return c.json({ success: true, message: `人員【${user.name}】已成功刪除！` });
   } catch (err: any) {
     return c.json({ success: false, message: err?.message || '刪除失敗' }, 500);
   }
@@ -382,7 +382,6 @@ app.post('/api/order/self-update', async (c) => {
 
     const db = c.env.DB;
 
-    // 🛡️ 檢查欲更換的品項其店家是否已截止或休息
     const targetStore: any = await db.prepare(`
       SELECT s.name, s.is_active FROM menu_items m
       JOIN stores s ON m.store_id = s.id
@@ -411,7 +410,7 @@ app.post('/api/order/self-update', async (c) => {
 });
 
 // ==========================================
-// 4. 店家與菜單管理 API (完整補齊 CRUD)
+// 4. 店家與菜單管理 API
 // ==========================================
 app.post('/api/store/add', async (c) => {
   const { name, phone, address, category } = await c.req.json();
@@ -424,7 +423,6 @@ app.post('/api/store/add', async (c) => {
   return c.json({ success: true, message: '店家新增成功' });
 });
 
-// 🌟 修改店家資訊 API (解決 404 問題)
 app.post('/api/store/update', async (c) => {
   try {
     const { storeId, name, phone, address, category } = await c.req.json();
@@ -451,7 +449,6 @@ app.post('/api/store/update', async (c) => {
   }
 });
 
-// 新增菜單品項
 app.post('/api/menu/add', async (c) => {
   try {
     const { storeId, itemName, price } = await c.req.json();
@@ -468,7 +465,6 @@ app.post('/api/menu/add', async (c) => {
   }
 });
 
-// 🌟 修改菜單品項 API (同步連動更新未結清的訂單價格)
 app.post('/api/menu/update', async (c) => {
   try {
     const { itemId, itemName, price, isAvailable } = await c.req.json();
@@ -479,7 +475,6 @@ app.post('/api/menu/update', async (c) => {
     const db = c.env.DB;
 
     await db.batch([
-      // 1. 更新菜單品項本身
       db.prepare(`
         UPDATE menu_items 
         SET item_name = ?, price = ?, is_available = ?
@@ -490,8 +485,6 @@ app.post('/api/menu/update', async (c) => {
         isAvailable !== undefined ? Number(isAvailable) : 1, 
         mId
       ),
-
-      // 2. 同步更新現有未收款/今日訂單的單價，避免前後台金額脫鉤
       db.prepare(`
         UPDATE orders 
         SET price = ? 
@@ -505,7 +498,6 @@ app.post('/api/menu/update', async (c) => {
   }
 });
 
-// 刪除菜單品項 (修正 404)
 app.post('/api/menu/delete', async (c) => {
   try {
     const { itemId } = await c.req.json();
@@ -548,7 +540,7 @@ app.post('/api/store/toggle', async (c) => {
   try {
     const body = await c.req.json();
     const storeId = Number(body.storeId);
-    const status = Number(body.status); // 1: 供餐, 2: 截止, 0: 休息
+    const status = Number(body.status);
 
     if (isNaN(storeId) || ![0, 1, 2].includes(status)) {
       return c.json({ success: false, message: '狀態參數錯誤' }, 400);
@@ -557,12 +549,10 @@ app.post('/api/store/toggle', async (c) => {
     const db = c.env.DB;
     const statements: any[] = [];
 
-    // 1. 更新店家狀態
     statements.push(
       db.prepare("UPDATE stores SET is_active = ? WHERE id = ?").bind(status, storeId)
     );
 
-    // 2. 只有切換為「休息 (0)」才清空該店家訂單；切換為「截止 (2)」時完整保留！
     if (status === 0) {
       statements.push(
         db.prepare(`
